@@ -44,6 +44,7 @@ import { documentApi, readingApi, userApi, type DocumentItem } from "@/lib/api";
 import {
   loadUserSettings,
   saveUserSettings,
+  subscribeToUserSettings,
   resetUserSettingsToDefaults,
   getBrowserVoices,
   speakText,
@@ -57,9 +58,10 @@ import { type ReaderFont } from "@/lib/readerSettings";
 interface SettingsPageProps {
   currentUser?: { id?: number; name?: string; email?: string | null; phone?: string | null; createdAt?: string } | null;
   onThemeChange?: (theme: "light" | "dark") => void;
+  currentTheme?: "light" | "dark";
 }
 
-export default function SettingsPage({ currentUser, onThemeChange }: SettingsPageProps) {
+export default function SettingsPage({ currentUser, onThemeChange, currentTheme }: SettingsPageProps) {
   const [settings, setSettings] = useState<UserSettings>(() => loadUserSettings(currentUser?.id));
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -105,6 +107,32 @@ export default function SettingsPage({ currentUser, onThemeChange }: SettingsPag
     }
   }, [currentUser?.id]);
 
+  // Synchronize immediately when currentTheme prop changes
+  useEffect(() => {
+    if (currentTheme && currentTheme !== settings.appearance.theme) {
+      setSettings((prev) => ({
+        ...prev,
+        appearance: { theme: currentTheme },
+      }));
+    }
+  }, [currentTheme]);
+
+  // Subscribe to real-time user settings changes across the application
+  useEffect(() => {
+    const unsub = subscribeToUserSettings((newSettings) => {
+      setSettings((prev) => {
+        if (prev.appearance.theme !== newSettings.appearance.theme) {
+          return {
+            ...prev,
+            appearance: { theme: newSettings.appearance.theme },
+          };
+        }
+        return prev;
+      });
+    });
+    return unsub;
+  }, []);
+
   // Load available browser voices for speech synthesis
   useEffect(() => {
     if (!isSpeechSupported()) return;
@@ -139,6 +167,9 @@ export default function SettingsPage({ currentUser, onThemeChange }: SettingsPag
       saveUserSettings(next, currentUser?.id);
       if (onThemeChange && next.appearance.theme !== prev.appearance.theme) {
         onThemeChange(next.appearance.theme);
+      }
+      if (next.goal.goalMinutes !== prev.goal.goalMinutes) {
+        readingApi.updateGoal(next.goal.goalMinutes).catch(() => {});
       }
       return next;
     });

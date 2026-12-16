@@ -23,8 +23,20 @@ import {
   type ReaderViewMode,
 } from "@/lib/readerSettings";
 import { useReadingSession } from "@/lib/useReadingSession";
-import { loadUserSettings, recordReadingMinutes, speakText, stopSpeech } from "@/lib/appSettings";
+import {
+  loadUserSettings,
+  recordReadingMinutes,
+  speakText,
+  stopSpeech,
+  pauseSpeech,
+  resumeSpeech,
+  restartSpeechWithOptions,
+  isSpeechSupported,
+  getBrowserVoices,
+  subscribeToUserSettings,
+} from "@/lib/appSettings";
 import { documentApi, aiApi, type HighlightRecord, type AiAction, type AiLevel } from "@/lib/api";
+import { RagChatPanel } from "@/components/RagChatPanel";
 
 // Setup pdf.js worker
 pdfjs.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
@@ -43,12 +55,35 @@ function getCharacterOffset(container: Node, targetNode: Node, targetOffset: num
   return charCount;
 }
 
+async function extractTextFromPdfPage(page: any): Promise<string> {
+  const textContent = await page.getTextContent();
+  if (!textContent || !Array.isArray(textContent.items)) return "";
+  return textContent.items
+    .map((item: any) => ("str" in item ? String(item.str || "") : "") + (item?.hasEOL ? "\n" : " "))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 interface PDFReaderProps {
   source: DocumentReaderSource;
 }
 
 const ZOOM_STEPS = [50, 75, 100, 125, 150, 175, 200];
 const DEFAULT_ZOOM_IDX = 2; // 100%
+
+const SIDEBAR_WIDTH_STORAGE_KEY = "readable_reader_sidebar_width";
+const DEFAULT_SIDEBAR_WIDTH = 320;
+const MIN_SIDEBAR_WIDTH = 260;
+const MAX_SIDEBAR_WIDTH = 720;
+
+function clampSidebarWidth(width: number, viewportWidth?: number): number {
+  const vw = viewportWidth ?? (typeof window !== "undefined" ? window.innerWidth : 1280);
+  const safeMin = Math.min(MIN_SIDEBAR_WIDTH, Math.max(200, vw - 80));
+  const dynamicMax = Math.max(safeMin, Math.min(MAX_SIDEBAR_WIDTH, Math.floor(vw * 0.65), vw - 280));
+  const safeWidth = Number.isFinite(width) ? width : DEFAULT_SIDEBAR_WIDTH;
+  return Math.round(Math.max(safeMin, Math.min(dynamicMax, safeWidth)));
+}
 
 export default function PDFReader({ source }: PDFReaderProps) {
   const navigate = useNavigate();
@@ -101,8 +136,25 @@ export default function PDFReader({ source }: PDFReaderProps) {
   } = useReadingSession(source.documentId, totalPages);
 
   // PDF loading state
-  const [pdfLoading, setPdfLoading] = useState(true);
-  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfLoading, setPdfLoading] = useState(!source.streamError && Boolean(source.pdfSource));
+  const [pdfError, setPdfError] = useState<string | null>(source.streamError ?? null);
+
+  // Attach JWT auth header for PDF.js when streaming directly from a protected API URL
+  const pdfDocumentOptions = useMemo(() => {
+    if (typeof source.pdfSource !== "string" || !source.pdfSource || source.documentId === "demo") {
+      return undefined;
+    }
+    const token =
+      typeof window !== "undefined" ? localStorage.getItem("readable_token")?.trim() : null;
+    if (!token) {
+      return undefined;
+    }
+    return {
+      httpHeaders: {
+        Authorization: `Bearer ${token}`,
+      },
+    };
+  }, [source.documentId, source.pdfSource]);
 
   // Ref to the page container
   const pageContainerRef = useRef<HTMLDivElement | null>(null);
@@ -115,8 +167,90 @@ export default function PDFReader({ source }: PDFReaderProps) {
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // AI Assistant state & refs
-  const [sidebarTab, setSidebarTab] = useState<"notes" | "ai">("notes");
+  // AI Assistant, Chat & Notes sidebar width state & resize handlers
+  const [sidebarTab, setSidebarTab] = useState<"notes" | "ai" | "chat">("notes");
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = typeof window !== "undefined" ? localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY) : null;
+      if (saved) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          return clampSidebarWidth(parsed);
+        }
+      }
+    } catch {}
+    return DEFAULT_SIDEBAR_WIDTH;
+  });
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [resizeHandleHovered, setResizeHandleHovered] = useState(false);
+  const sidebarWidthRef = useRef<number>(sidebarWidth);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    sidebarWidthRef.current = sidebarWidth;
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    const handleWindowResize = () => {
+      setSidebarWidth((prev) => {
+        const next = clampSidebarWidth(prev, window.innerWidth);
+        if (next !== prev) {
+          try {
+            localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+          } catch {}
+        }
+        return next;
+      });
+    };
+    window.addEventListener("resize", handleWindowResize);
+    return () => {
+      window.removeEventListener("resize", handleWindowResize);
+      if (dragCleanupRef.current) dragCleanupRef.current();
+    };
+  }, []);
+
+  const handleSidebarResizeStart = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startWidth = sidebarWidthRef.current;
+    setIsResizingSidebar(true);
+
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const deltaX = startX - moveEvent.clientX;
+      const nextWidth = clampSidebarWidth(startWidth + deltaX, window.innerWidth);
+      sidebarWidthRef.current = nextWidth;
+      setSidebarWidth(nextWidth);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setIsResizingSidebar(false);
+      dragCleanupRef.current = null;
+    };
+
+    const onMouseUp = () => {
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidthRef.current));
+      } catch {}
+      cleanup();
+    };
+
+    if (dragCleanupRef.current) dragCleanupRef.current();
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  }, []);
   const [aiDropdown, setAiDropdown] = useState<{
     text: string;
     top: number;
@@ -164,6 +298,105 @@ export default function PDFReader({ source }: PDFReaderProps) {
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingDoc, setDeletingDoc] = useState(false);
+
+  // ---------------------------------------------------------------------------
+  // Focus Mode & Focus Timer state
+  // ---------------------------------------------------------------------------
+  type FocusTimerMode = "pomodoro_focus" | "pomodoro_break" | "stopwatch";
+  const [focusMode, setFocusMode] = useState(false);
+  const [timerMode, setTimerMode] = useState<FocusTimerMode>("pomodoro_focus");
+  const [timerSeconds, setTimerSeconds] = useState(25 * 60); // 25m default
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [timerPresetOpen, setTimerPresetOpen] = useState(false);
+  const timerIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const selectTimerPreset = (mode: FocusTimerMode) => {
+    setTimerRunning(false);
+    setTimerMode(mode);
+    if (mode === "pomodoro_focus") {
+      setTimerSeconds(25 * 60);
+    } else if (mode === "pomodoro_break") {
+      setTimerSeconds(5 * 60);
+    } else {
+      setTimerSeconds(0);
+    }
+    setTimerPresetOpen(false);
+  };
+
+  const toggleTimer = () => {
+    if (timerSeconds === 0 && timerMode !== "stopwatch") {
+      if (timerMode === "pomodoro_focus") setTimerSeconds(25 * 60);
+      else if (timerMode === "pomodoro_break") setTimerSeconds(5 * 60);
+    }
+    setTimerRunning((prev) => !prev);
+  };
+
+  const resetTimer = () => {
+    setTimerRunning(false);
+    if (timerMode === "pomodoro_focus") setTimerSeconds(25 * 60);
+    else if (timerMode === "pomodoro_break") setTimerSeconds(5 * 60);
+    else setTimerSeconds(0);
+  };
+
+  // Timer interval effect
+  useEffect(() => {
+    if (timerRunning) {
+      timerIntervalRef.current = setInterval(() => {
+        setTimerSeconds((prev) => {
+          if (timerMode === "stopwatch") {
+            return prev + 1;
+          } else {
+            if (prev <= 1) {
+              setTimerRunning(false);
+              showToast(
+                timerMode === "pomodoro_focus"
+                  ? "🎉 25-minute Focus Session complete! Time for a break."
+                  : "🔔 Break over! Ready to focus again?"
+              );
+              return 0;
+            }
+            return prev - 1;
+          }
+        });
+      }, 1000);
+    } else {
+      if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    }
+    return () => {
+      if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    };
+  }, [timerRunning, timerMode, showToast]);
+
+  const formatTimerDisplay = (totalSec: number) => {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return String(mins).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
+  };
+
+  const enterFocusMode = () => {
+    setFocusMode(true);
+    setPrefsOpen(false);
+    setNotesPanelOpen(false);
+    setHighlightMenuOpen(false);
+    showToast("🎯 Entered Focus Mode. Press Esc anytime to exit.");
+  };
+
+  const exitFocusMode = () => {
+    setFocusMode(false);
+    setTimerPresetOpen(false);
+    showToast("Exited Focus Mode.");
+  };
+
+  // Escape key exits Focus Mode
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && focusMode) {
+        exitFocusMode();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [focusMode]);
 
   const handleDeleteCurrentDocument = async () => {
     setDeletingDoc(true);
@@ -300,31 +533,297 @@ export default function PDFReader({ source }: PDFReaderProps) {
 
   const pageText = currentPageContent?.text || "";
 
-  // Auto-read page text when enabled in settings
+  // Text-to-Speech (TTS) state & PDF.js text fallback
+  const pageKey = `${source.documentId}:${currentPage}`;
+  const [ttsState, setTtsState] = useState<{ key: string; status: "idle" | "playing" | "paused" }>({
+    key: "",
+    status: "idle",
+  });
+  const ttsStatus = ttsState.key === pageKey ? ttsState.status : "idle";
+  const [ttsSpeed, setTtsSpeed] = useState<number>(() => loadUserSettings().readAloud?.speed || 1.0);
+  const [pdfPageTextState, setPdfPageTextState] = useState<{ key: string; text: string }>({
+    key: "",
+    text: "",
+  });
+  const pdfPageText = pdfPageTextState.key === pageKey ? pdfPageTextState.text : "";
+  const pdfDocRef = useRef<any>(null);
+  const currentPageRef = useRef<number>(currentPage);
+  const autoReadPageRef = useRef<string | null>(null);
+
+  const effectivePageText = (pageText || pdfPageText).trim();
+
+  // Warm up browser voices, sync speed preference, and clean up speech on unmount
   useEffect(() => {
-    const userSettings = loadUserSettings();
-    if (userSettings.readAloud?.autoRead && pageText) {
-      speakText(pageText, userSettings.readAloud);
+    if (isSpeechSupported()) {
+      getBrowserVoices();
+      const handleVoicesChanged = () => getBrowserVoices();
+      window.speechSynthesis.addEventListener?.("voiceschanged", handleVoicesChanged);
+      const unsub = subscribeToUserSettings((s) => {
+        if (s.readAloud?.speed) {
+          setTtsSpeed(s.readAloud.speed);
+        }
+      });
+      return () => {
+        window.speechSynthesis.removeEventListener?.("voiceschanged", handleVoicesChanged);
+        unsub();
+        stopSpeech();
+      };
     }
     return () => {
       stopSpeech();
     };
-  }, [currentPage, pageText]);
+  }, []);
 
-  // Track active reading time toward daily reading goal
+  // Reset PDF proxy reference when document changes
   useEffect(() => {
-    let readingSeconds = 0;
+    pdfDocRef.current = null;
+  }, [source.documentId]);
+
+  // Stop previous speech immediately when page or document changes
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+    stopSpeech();
+    autoReadPageRef.current = null;
+  }, [currentPage, source.documentId]);
+
+  // Auto-read page text when enabled in settings
+  useEffect(() => {
+    const userSettings = loadUserSettings();
+    if (userSettings.readAloud?.autoRead && effectivePageText && autoReadPageRef.current !== pageKey) {
+      autoReadPageRef.current = pageKey;
+      const started = speakText(
+        effectivePageText,
+        { ...userSettings.readAloud, speed: ttsSpeed },
+        () => setTtsState({ key: pageKey, status: "idle" }),
+        () => setTtsState({ key: pageKey, status: "idle" })
+      );
+      if (started) {
+        queueMicrotask(() => setTtsState({ key: pageKey, status: "playing" }));
+      }
+    }
+  }, [pageKey, effectivePageText, ttsSpeed]);
+
+  const handleTtsPlay = async () => {
+    if (!isSpeechSupported()) {
+      showToast("Text-to-Speech is not supported in this browser.");
+      return;
+    }
+
+    let textToRead = effectivePageText;
+    if (!textToRead && pdfDocRef.current) {
+      try {
+        const page = await pdfDocRef.current.getPage(currentPage);
+        textToRead = await extractTextFromPdfPage(page);
+        if (currentPageRef.current === currentPage) {
+          setPdfPageTextState({ key: pageKey, text: textToRead });
+        }
+      } catch {
+        textToRead = "";
+      }
+    }
+
+    if (!textToRead || !textToRead.trim()) {
+      showToast(`No readable text on page ${currentPage}.`);
+      return;
+    }
+
+    const userReadAloud = loadUserSettings().readAloud;
+    const started = speakText(
+      textToRead,
+      { ...userReadAloud, speed: ttsSpeed },
+      () => setTtsState({ key: pageKey, status: "idle" }),
+      () => {
+        setTtsState({ key: pageKey, status: "idle" });
+        showToast("Unable to play Text-to-Speech in this browser.");
+      }
+    );
+
+    if (started) {
+      setTtsState({ key: pageKey, status: "playing" });
+    }
+  };
+
+  const handleTtsPause = () => {
+    if (pauseSpeech()) {
+      setTtsState({ key: pageKey, status: "paused" });
+    }
+  };
+
+  const handleTtsResume = () => {
+    if (resumeSpeech()) {
+      setTtsState({ key: pageKey, status: "playing" });
+    } else {
+      handleTtsPlay();
+    }
+  };
+
+  const handleTtsStop = () => {
+    stopSpeech();
+    setTtsState({ key: pageKey, status: "idle" });
+  };
+
+  const handleTtsSpeedChange = (newSpeed: number) => {
+    setTtsSpeed(newSpeed);
+    if (ttsStatus === "playing" || ttsStatus === "paused") {
+      const userReadAloud = loadUserSettings().readAloud;
+      if (restartSpeechWithOptions({ ...userReadAloud, speed: newSpeed })) {
+        setTtsState({ key: pageKey, status: "playing" });
+      }
+    }
+  };
+
+  const speedOptions = Array.from(new Set([0.75, 1.0, 1.25, 1.5, 1.75, 2.0, ttsSpeed])).sort((a, b) => a - b);
+
+  const renderTtsControls = () => {
+    if (ttsStatus === "idle") {
+      return (
+        <button
+          type="button"
+          onClick={handleTtsPlay}
+          title={isSpeechSupported() ? "Read current page aloud (Text-to-Speech)" : "Text-to-Speech is not supported in this browser"}
+          aria-label="Play Text-to-Speech for current page"
+          style={{
+            background: themeColors.btnBg,
+            border: `1px solid ${themeColors.border}`,
+            color: themeColors.text,
+            borderRadius: 8,
+            padding: "6px 10px",
+            fontSize: "0.8125rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+            whiteSpace: "nowrap",
+          }}
+        >
+          <span>🔊</span>
+          <span className="hidden sm:inline">Listen</span>
+        </button>
+      );
+    }
+
+    return (
+      <div
+        role="group"
+        aria-label="Text-to-Speech controls"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          background: themeColors.btnBg,
+          border: `1px solid ${themeColors.accent}`,
+          borderRadius: 8,
+          padding: "3px 6px",
+        }}
+      >
+        <button
+          type="button"
+          onClick={ttsStatus === "playing" ? handleTtsPause : handleTtsResume}
+          title={ttsStatus === "playing" ? "Pause speech" : "Resume speech"}
+          aria-label={ttsStatus === "playing" ? "Pause speech" : "Resume speech"}
+          style={{
+            background: themeColors.accent,
+            color: "#fff",
+            border: "none",
+            borderRadius: 6,
+            padding: "3px 8px",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            whiteSpace: "nowrap",
+          }}
+        >
+          {ttsStatus === "playing" ? "⏸ Pause" : "▶ Resume"}
+        </button>
+
+        <button
+          type="button"
+          onClick={handleTtsStop}
+          title="Stop speech"
+          aria-label="Stop speech"
+          style={{
+            background: "transparent",
+            color: themeColors.text,
+            border: `1px solid ${themeColors.border}`,
+            borderRadius: 6,
+            padding: "3px 7px",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            whiteSpace: "nowrap",
+          }}
+        >
+          ⏹ Stop
+        </button>
+
+        <select
+          value={ttsSpeed}
+          onChange={(e) => handleTtsSpeedChange(parseFloat(e.target.value))}
+          title="Speech speed"
+          aria-label="Speech speed"
+          style={{
+            background: themeColors.bg,
+            color: themeColors.text,
+            border: `1px solid ${themeColors.border}`,
+            borderRadius: 6,
+            padding: "2px 4px",
+            fontSize: "0.75rem",
+            fontWeight: 600,
+            cursor: "pointer",
+            outline: "none",
+          }}
+        >
+          {speedOptions.map((spd) => (
+            <option key={spd} value={spd}>
+              {spd}x
+            </option>
+          ))}
+        </select>
+      </div>
+    );
+  };
+
+  // Track active reading time toward daily reading goal with user activity & idle detection
+  useEffect(() => {
+    let activeSeconds = 0;
+    let lastActivityTime = Date.now();
+    const IDLE_THRESHOLD_MS = 45000; // 45 seconds of inactivity = idle
+
+    const onUserActivity = () => {
+      lastActivityTime = Date.now();
+    };
+
+    const events = ["mousemove", "mousedown", "keydown", "scroll", "touchstart", "wheel"];
+    events.forEach((evt) => window.addEventListener(evt, onUserActivity, { passive: true }));
+
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        readingSeconds += 10;
-        if (readingSeconds >= 60) {
-          recordReadingMinutes(1);
-          readingSeconds = 0;
+        const isSpeaking = typeof window !== "undefined" && window.speechSynthesis && window.speechSynthesis.speaking;
+        const isUserActive = (Date.now() - lastActivityTime < IDLE_THRESHOLD_MS) || Boolean(isSpeaking);
+
+        if (isUserActive) {
+          activeSeconds += 10;
+          if (activeSeconds >= 60) {
+            recordReadingMinutes(1, undefined, source?.documentId);
+            activeSeconds = 0;
+          }
         }
       }
     }, 10000);
-    return () => clearInterval(interval);
-  }, []);
+
+    return () => {
+      clearInterval(interval);
+      events.forEach((evt) => window.removeEventListener(evt, onUserActivity));
+      // Credit active time if >= 30s upon leaving reader so user doesn't lose progress
+      if (activeSeconds >= 30) {
+        recordReadingMinutes(1, undefined, source?.documentId);
+      }
+    };
+  }, [source?.documentId]);
 
   // Valid highlights for active page (Item 2: skip non-matching text or old rects form)
   const validPageHighlights = useMemo(() => {
@@ -465,6 +964,9 @@ export default function PDFReader({ source }: PDFReaderProps) {
       const target = e.target as HTMLElement | null;
       if (!highlightMenuRef.current?.contains(target)) {
         setHighlightMenuOpen(false);
+      }
+      if (target && !target.closest(".focus-timer-dropdown")) {
+        setTimerPresetOpen(false);
       }
       if (aiDropdownRef.current && !aiDropdownRef.current.contains(target)) {
         setAiDropdown(null);
@@ -620,9 +1122,388 @@ export default function PDFReader({ source }: PDFReaderProps) {
       onTouchEnd={handleSelectionDetection}
     >
       {/* -------------------------------------------------------------------- */}
-      {/* Top Navigation & Toolbar                                             */}
+      {/* Top Navigation & Toolbar (Standard or Focus Mode)                     */}
       {/* -------------------------------------------------------------------- */}
-      <header
+      {focusMode ? (
+        <header
+          style={{
+            minHeight: 52,
+            background: themeColors.toolbar,
+            borderBottom: `1px solid ${themeColors.border}`,
+            padding: "6px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            zIndex: 30,
+            flexShrink: 0,
+            flexWrap: "wrap",
+            transition: "all 0.2s ease",
+          }}
+        >
+          {/* Left: Focus Badge & Document Title */}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                background: themeColors.accentTint,
+                color: themeColors.accent,
+                padding: "4px 8px",
+                borderRadius: 6,
+                fontSize: "0.75rem",
+                fontWeight: 700,
+                letterSpacing: "0.02em",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <span>🎯</span>
+              <span>FOCUS MODE</span>
+            </div>
+            <span
+              style={{
+                fontSize: "0.875rem",
+                fontWeight: 500,
+                color: themeColors.textMuted,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                maxWidth: "200px",
+              }}
+              title={source.title}
+            >
+              {source.title}
+            </span>
+          </div>
+
+          {/* Center: Page Navigation & Quick Text Size */}
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              onClick={prevPage}
+              disabled={currentPage <= 1}
+              title="Previous page (Left Arrow)"
+              style={{
+                background: themeColors.btnBg,
+                border: `1px solid ${themeColors.border}`,
+                color: currentPage <= 1 ? themeColors.textMuted : themeColors.text,
+                opacity: currentPage <= 1 ? 0.4 : 1,
+                borderRadius: 6,
+                padding: "4px 8px",
+                fontSize: "0.8125rem",
+                cursor: currentPage <= 1 ? "not-allowed" : "pointer",
+                fontWeight: 600,
+              }}
+            >
+              ←
+            </button>
+
+            <form
+              onSubmit={handlePageInputSubmit}
+              style={{ display: "flex", alignItems: "center", gap: 4 }}
+            >
+              <input
+                type="number"
+                min={1}
+                max={totalPages}
+                value={pageInput}
+                onChange={(e) => setPageInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    handlePageInputSubmit(e);
+                  }
+                }}
+                title="Go to page"
+                aria-label="Go to page"
+                style={{
+                  width: 44,
+                  textAlign: "center",
+                  background: themeColors.bg,
+                  color: themeColors.text,
+                  border: `1px solid ${themeColors.border}`,
+                  borderRadius: 6,
+                  padding: "3px 2px",
+                  fontSize: "0.8125rem",
+                  fontWeight: 600,
+                  outline: "none",
+                }}
+              />
+              <span style={{ fontSize: "0.75rem", color: themeColors.textMuted }}>
+                / {totalPages}
+              </span>
+            </form>
+
+            <button
+              type="button"
+              onClick={nextPage}
+              disabled={currentPage >= totalPages}
+              title="Next page (Right Arrow)"
+              style={{
+                background: themeColors.btnBg,
+                border: `1px solid ${themeColors.border}`,
+                color: currentPage >= totalPages ? themeColors.textMuted : themeColors.text,
+                opacity: currentPage >= totalPages ? 0.4 : 1,
+                borderRadius: 6,
+                padding: "4px 8px",
+                fontSize: "0.8125rem",
+                cursor: currentPage >= totalPages ? "not-allowed" : "pointer",
+                fontWeight: 600,
+              }}
+            >
+              →
+            </button>
+
+            {/* Quick Text Size Adjuster */}
+            {activeViewMode === "text" && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 3,
+                  marginLeft: 6,
+                  background: themeColors.btnBg,
+                  borderRadius: 6,
+                  padding: "2px 4px",
+                  border: `1px solid ${themeColors.border}`,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => changeFontSize(-2)}
+                  disabled={settings.fontSize <= 14}
+                  title="Decrease text size"
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: settings.fontSize <= 14 ? themeColors.textMuted : themeColors.text,
+                    cursor: settings.fontSize <= 14 ? "default" : "pointer",
+                    padding: "2px 6px",
+                    fontSize: "0.75rem",
+                    fontWeight: 700,
+                  }}
+                >
+                  A-
+                </button>
+                <span style={{ fontSize: "0.6875rem", color: themeColors.textMuted }}>
+                  {settings.fontSize}px
+                </span>
+                <button
+                  type="button"
+                  onClick={() => changeFontSize(2)}
+                  disabled={settings.fontSize >= 32}
+                  title="Increase text size"
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: settings.fontSize >= 32 ? themeColors.textMuted : themeColors.text,
+                    cursor: settings.fontSize >= 32 ? "default" : "pointer",
+                    padding: "2px 6px",
+                    fontSize: "0.75rem",
+                    fontWeight: 700,
+                  }}
+                >
+                  A+
+                </button>
+              </div>
+            )}
+            {renderTtsControls()}
+          </div>
+
+          {/* Right: Optional Focus Timer & Exit Button */}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, position: "relative" }}>
+            {/* Focus Timer Widget */}
+            <div
+              className="focus-timer-dropdown"
+              style={{
+                position: "relative",
+                display: "flex",
+                alignItems: "center",
+                background: themeColors.btnBg,
+                border: `1px solid ${timerRunning ? themeColors.accent : themeColors.border}`,
+                borderRadius: 8,
+                padding: "3px 8px",
+                gap: 6,
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setTimerPresetOpen((prev) => !prev)}
+                title="Select timer mode (Pomodoro 25m, Break 5m, Stopwatch)"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: themeColors.text,
+                  fontSize: "0.75rem",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "2px 4px",
+                }}
+              >
+                <span>⏱️</span>
+                <span style={{ fontFamily: "monospace", fontSize: "0.875rem", fontWeight: 700 }}>
+                  {formatTimerDisplay(timerSeconds)}
+                </span>
+                <span style={{ fontSize: "0.625rem", color: themeColors.textMuted }}>
+                  {timerMode === "pomodoro_focus" ? "25m" : timerMode === "pomodoro_break" ? "5m" : "Up"}
+                </span>
+                <span style={{ fontSize: "0.6rem", opacity: 0.7 }}>▼</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleTimer}
+                title={timerRunning ? "Pause timer" : "Start timer"}
+                style={{
+                  background: timerRunning ? themeColors.accent : "transparent",
+                  color: timerRunning ? "#fff" : themeColors.accent,
+                  border: `1px solid ${themeColors.accent}`,
+                  borderRadius: 6,
+                  padding: "3px 8px",
+                  fontSize: "0.75rem",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 3,
+                }}
+              >
+                {timerRunning ? "⏸ Pause" : "▶ Start"}
+              </button>
+
+              <button
+                type="button"
+                onClick={resetTimer}
+                title="Reset timer"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: themeColors.textMuted,
+                  fontSize: "0.8125rem",
+                  cursor: "pointer",
+                  padding: "2px 4px",
+                }}
+              >
+                ↺
+              </button>
+
+              {/* Timer Preset Dropdown */}
+              {timerPresetOpen && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 38,
+                    left: 0,
+                    width: 190,
+                    background: themeColors.toolbar,
+                    border: `1px solid ${themeColors.border}`,
+                    borderRadius: 8,
+                    boxShadow: "0 8px 24px rgba(0,0,0,0.18)",
+                    padding: 4,
+                    zIndex: 60,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => selectTimerPreset("pomodoro_focus")}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      border: "none",
+                      background: timerMode === "pomodoro_focus" ? themeColors.accentTint : "transparent",
+                      color: timerMode === "pomodoro_focus" ? themeColors.accent : themeColors.text,
+                      fontWeight: timerMode === "pomodoro_focus" ? 700 : 500,
+                      fontSize: "0.8125rem",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span>🎯 25m Focus</span>
+                    <span style={{ fontSize: "0.75rem", opacity: 0.8 }}>Pomodoro</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => selectTimerPreset("pomodoro_break")}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      border: "none",
+                      background: timerMode === "pomodoro_break" ? themeColors.accentTint : "transparent",
+                      color: timerMode === "pomodoro_break" ? themeColors.accent : themeColors.text,
+                      fontWeight: timerMode === "pomodoro_break" ? 700 : 500,
+                      fontSize: "0.8125rem",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span>☕ 5m Break</span>
+                    <span style={{ fontSize: "0.75rem", opacity: 0.8 }}>Short Break</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => selectTimerPreset("stopwatch")}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      border: "none",
+                      background: timerMode === "stopwatch" ? themeColors.accentTint : "transparent",
+                      color: timerMode === "stopwatch" ? themeColors.accent : themeColors.text,
+                      fontWeight: timerMode === "stopwatch" ? 700 : 500,
+                      fontSize: "0.8125rem",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <span>⏱️ Stopwatch</span>
+                    <span style={{ fontSize: "0.75rem", opacity: 0.8 }}>Count up</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Exit Focus Mode Button */}
+            <button
+              type="button"
+              onClick={exitFocusMode}
+              title="Exit Focus Mode (Esc)"
+              style={{
+                background: themeColors.accent,
+                color: "#FFFFFF",
+                border: "none",
+                borderRadius: 8,
+                padding: "6px 14px",
+                fontSize: "0.8125rem",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+                transition: "all 0.15s ease",
+                whiteSpace: "nowrap",
+              }}
+            >
+              <span>✕ Exit Focus</span>
+              <span style={{ fontSize: "0.6875rem", opacity: 0.85, fontWeight: 500 }}>(Esc)</span>
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header
         style={{
           height: 56,
           background: themeColors.toolbar,
@@ -842,6 +1723,36 @@ export default function PDFReader({ source }: PDFReaderProps) {
             }}
           >
             ✨ AI
+          </button>
+
+          {/* Chat with PDF Toggle Button */}
+          <button
+            type="button"
+            onClick={() => {
+              if (notesPanelOpen && sidebarTab === "chat") {
+                setNotesPanelOpen(false);
+              } else {
+                setNotesPanelOpen(true);
+                setSidebarTab("chat");
+              }
+            }}
+            title="Toggle PDF Chat"
+            aria-label="Toggle PDF Chat"
+            style={{
+              background: notesPanelOpen && sidebarTab === "chat" ? themeColors.accentTint : themeColors.btnBg,
+              border: `1px solid ${notesPanelOpen && sidebarTab === "chat" ? themeColors.accent : themeColors.border}`,
+              color: notesPanelOpen && sidebarTab === "chat" ? themeColors.accent : themeColors.text,
+              borderRadius: 8,
+              padding: "6px 10px",
+              fontSize: "0.8125rem",
+              fontWeight: 500,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+            }}
+          >
+            💬 Chat
           </button>
 
           {/* Highlight Dropdown Button (Requirement 1 & 2) */}
@@ -1071,6 +1982,41 @@ export default function PDFReader({ source }: PDFReaderProps) {
               {activeViewMode === "text" ? "📄 View PDF" : "✨ Text Mode"}
             </button>
           )}
+
+          {/* Text-to-Speech Controls */}
+          {renderTtsControls()}
+
+          {/* Focus Mode Entry Button */}
+          <button
+            type="button"
+            onClick={enterFocusMode}
+            title="Enter Focus Mode (Distraction-free reading)"
+            style={{
+              background: themeColors.btnBg,
+              border: `1px solid ${themeColors.border}`,
+              color: themeColors.text,
+              borderRadius: 8,
+              padding: "6px 10px",
+              fontSize: "0.8125rem",
+              fontWeight: 600,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              transition: "all 0.15s ease",
+            }}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.borderColor = themeColors.accent;
+              e.currentTarget.style.color = themeColors.accent;
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.borderColor = themeColors.border;
+              e.currentTarget.style.color = themeColors.text;
+            }}
+          >
+            <span>🎯</span>
+            <span className="hidden sm:inline">Focus Mode</span>
+          </button>
 
           {/* Reading Preferences Toggle Button */}
           <button
@@ -1352,6 +2298,7 @@ export default function PDFReader({ source }: PDFReaderProps) {
           )}
         </div>
       </header>
+      )}
 
 
       {/* -------------------------------------------------------------------- */}
@@ -1439,8 +2386,9 @@ export default function PDFReader({ source }: PDFReaderProps) {
           ref={mainCanvasRef}
           style={{
             flex: 1,
+            minWidth: 0,
             overflowY: "auto",
-            padding: "24px 16px 80px",
+            padding: focusMode ? "20px 16px 54px" : "24px 16px 80px",
             display: "flex",
             justifyContent: "center",
             alignItems: "flex-start",
@@ -1613,37 +2561,55 @@ export default function PDFReader({ source }: PDFReaderProps) {
                 </div>
               )}
 
-              <div
-                ref={pageContainerRef}
-                style={{
-                  position: "relative",
-                  boxShadow: "0 6px 24px rgba(0,0,0,0.18)",
-                  borderRadius: 6,
-                  overflow: "hidden",
-                  maxWidth: "100%",
-                }}
-              >
-                <Document
-                  file={source.pdfSource}
-                  onLoadSuccess={({ numPages }) => {
-                    setNumPdfPages(numPages);
-                    setPdfLoading(false);
+              {source.pdfSource && (
+                <div
+                  ref={pageContainerRef}
+                  style={{
+                    position: "relative",
+                    boxShadow: "0 6px 24px rgba(0,0,0,0.18)",
+                    borderRadius: 6,
+                    overflow: "hidden",
+                    maxWidth: "100%",
                   }}
-                  onLoadError={(err) => {
-                    setPdfError(err.message);
-                    setPdfLoading(false);
-                  }}
-                  loading={null}
                 >
-                  <Page
-                    key={`pdf_page_${currentPage}`}
-                    pageNumber={currentPage}
-                    scale={settings.zoom / 100}
-                    renderTextLayer={true}
-                    renderAnnotationLayer={true}
-                  />
-                </Document>
-              </div>
+                  <Document
+                    file={source.pdfSource}
+                    options={pdfDocumentOptions}
+                    onLoadSuccess={(pdf) => {
+                      pdfDocRef.current = pdf;
+                      setNumPdfPages(pdf.numPages);
+                      setPdfLoading(false);
+                    }}
+                    onLoadError={(err) => {
+                      setPdfError(err.message);
+                      setPdfLoading(false);
+                    }}
+                    loading={null}
+                  >
+                    <Page
+                      key={`pdf_page_${currentPage}`}
+                      pageNumber={currentPage}
+                      scale={settings.zoom / 100}
+                      renderTextLayer={true}
+                      renderAnnotationLayer={true}
+                      onLoadSuccess={(page) => {
+                        if (!pageText) {
+                          extractTextFromPdfPage(page)
+                            .then((txt) => {
+                              if (currentPageRef.current === page.pageNumber) {
+                                setPdfPageTextState({
+                                  key: `${source.documentId}:${page.pageNumber}`,
+                                  text: txt,
+                                });
+                              }
+                            })
+                            .catch(() => {});
+                        }
+                      }}
+                    />
+                  </Document>
+                </div>
+              )}
             </div>
           )}
         </main>
@@ -1651,19 +2617,81 @@ export default function PDFReader({ source }: PDFReaderProps) {
         {/* ------------------------------------------------------------------ */}
         {/* Slide-out Notes Panel                                              */}
         {/* ------------------------------------------------------------------ */}
-        {notesPanelOpen && (
-          <aside
-            style={{
-              width: 320,
-              background: themeColors.toolbar,
-              borderLeft: `1px solid ${themeColors.border}`,
-              display: "flex",
-              flexDirection: "column",
-              flexShrink: 0,
-              zIndex: 28,
-              boxShadow: "-4px 0 16px rgba(0,0,0,0.06)",
-            }}
-          >
+        {notesPanelOpen && !focusMode && (
+          <>
+            {/* Draggable Vertical Resize Handle */}
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize AI and Notes sidebar"
+              aria-valuenow={sidebarWidth}
+              aria-valuemin={MIN_SIDEBAR_WIDTH}
+              aria-valuemax={MAX_SIDEBAR_WIDTH}
+              title="Drag to resize sidebar (double-click to reset)"
+              onMouseDown={handleSidebarResizeStart}
+              onDoubleClick={() => {
+                const resetWidth = clampSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+                setSidebarWidth(resetWidth);
+                try {
+                  localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(resetWidth));
+                } catch {}
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                  e.preventDefault();
+                  const step = e.key === "ArrowLeft" ? 24 : -24;
+                  const next = clampSidebarWidth(sidebarWidth + step);
+                  setSidebarWidth(next);
+                  try {
+                    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+                  } catch {}
+                }
+              }}
+              onMouseEnter={() => setResizeHandleHovered(true)}
+              onMouseLeave={() => setResizeHandleHovered(false)}
+              style={{
+                width: 8,
+                marginLeft: -4,
+                marginRight: -4,
+                cursor: "col-resize",
+                flexShrink: 0,
+                zIndex: 35,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                position: "relative",
+                background: isResizingSidebar || resizeHandleHovered ? themeColors.accentTint : "transparent",
+                transition: isResizingSidebar ? "none" : "background 0.15s ease",
+                touchAction: "none",
+              }}
+            >
+              <div
+                style={{
+                  width: isResizingSidebar || resizeHandleHovered ? 3 : 1,
+                  height: isResizingSidebar || resizeHandleHovered ? "100%" : "40px",
+                  borderRadius: 999,
+                  background: isResizingSidebar || resizeHandleHovered ? themeColors.accent : themeColors.border,
+                  opacity: isResizingSidebar || resizeHandleHovered ? 1 : 0.65,
+                  transition: isResizingSidebar ? "none" : "all 0.15s ease",
+                }}
+              />
+            </div>
+
+            <aside
+              style={{
+                width: sidebarWidth,
+                maxWidth: "100%",
+                background: themeColors.toolbar,
+                borderLeft: `1px solid ${themeColors.border}`,
+                display: "flex",
+                flexDirection: "column",
+                flexShrink: 0,
+                zIndex: 28,
+                boxShadow: "-4px 0 16px rgba(0,0,0,0.06)",
+                overflowX: "hidden",
+              }}
+            >
             {/* Sidebar Header with Tabs */}
             <div
               style={{
@@ -1737,6 +2765,27 @@ export default function PDFReader({ source }: PDFReaderProps) {
                       }}
                     />
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab("chat")}
+                  aria-label="PDF Chat tab"
+                  style={{
+                    background: sidebarTab === "chat" ? themeColors.accentTint : "none",
+                    color: sidebarTab === "chat" ? themeColors.accent : themeColors.textMuted,
+                    border: "none",
+                    borderRadius: 6,
+                    padding: "6px 10px",
+                    fontSize: "0.8125rem",
+                    fontWeight: sidebarTab === "chat" ? 700 : 500,
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 5,
+                  }}
+                >
+                  <span>💬 Chat</span>
                 </button>
               </div>
 
@@ -2180,8 +3229,11 @@ export default function PDFReader({ source }: PDFReaderProps) {
                         lineHeight: 1.6,
                         color: themeColors.text,
                         whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        overflowWrap: "anywhere",
                         maxHeight: "calc(100vh - 360px)",
                         overflowY: "auto",
+                        overflowX: "hidden",
                       }}
                     >
                       {aiState.answer}
@@ -2222,7 +3274,18 @@ export default function PDFReader({ source }: PDFReaderProps) {
                 )}
               </div>
             )}
-          </aside>
+
+            {/* TAB 3: RAG Document Chat View */}
+            {sidebarTab === "chat" && (
+              <RagChatPanel
+                documentId={source.documentId}
+                themeColors={themeColors}
+                onJumpToPage={goToPage}
+                isActiveTab={notesPanelOpen && sidebarTab === "chat"}
+              />
+            )}
+            </aside>
+          </>
         )}
       </div>
 
@@ -2231,10 +3294,10 @@ export default function PDFReader({ source }: PDFReaderProps) {
       {/* -------------------------------------------------------------------- */}
       <footer
         style={{
-          height: 48,
+          height: focusMode ? 36 : 48,
           background: themeColors.toolbar,
           borderTop: `1px solid ${themeColors.border}`,
-          padding: "0 20px",
+          padding: focusMode ? "0 16px" : "0 20px",
           display: "flex",
           alignItems: "center",
           gap: 14,

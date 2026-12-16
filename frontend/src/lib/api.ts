@@ -1,17 +1,61 @@
 
+export interface WeekDayStat {
+  day: string;
+  date: string;
+  minutes: number;
+  completed: boolean;
+  isToday: boolean;
+}
+
+export interface ReadingStats {
+  userId: number;
+  todayMinutes: number;
+  goalMinutes: number;
+  goalPercentage: number;
+  streak: number;
+  dailyRecords: Record<string, number>;
+  weekDays: WeekDayStat[];
+}
+
+
 // Centralized API client for all backend calls
 import axios from "axios";
 
+const rawApiUrl = (import.meta.env.VITE_API_URL || "/api").trim().replace(/\/+$/, "");
+export const API_BASE_URL =
+  rawApiUrl === "/api" || rawApiUrl.endsWith("/api")
+    ? rawApiUrl
+    : `${rawApiUrl}/api`;
+
 const api = axios.create({
-  baseURL: "/api",
+  baseURL: API_BASE_URL,
 });
 
 // Attach JWT token automatically from localStorage
 api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("readable_token");
+  const token =
+    typeof window !== "undefined" ? localStorage.getItem("readable_token")?.trim() : null;
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
+
+// Clear stale auth tokens when protected endpoints reject an expired or invalid JWT
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const requestUrl = String(error?.config?.url || "");
+    const isAuthAttempt =
+      requestUrl.includes("/auth/login") || requestUrl.includes("/auth/register");
+
+    if (status === 401 && !isAuthAttempt && typeof window !== "undefined") {
+      localStorage.removeItem("readable_token");
+      localStorage.removeItem("readable_user");
+    }
+
+    return Promise.reject(error);
+  }
+);
 
 export const authApi = {
   register: (data: {
@@ -35,13 +79,15 @@ export interface DocumentItem {
   id: number;
   title: string;
   fileName: string;
-  s3Key: string;
+  fileUrl: string;
   fileSize: number;
   mimeType: string;
   userId: number;
   contentHash?: string | null;
   lastUploadedAt?: string;
   duplicate?: boolean;
+  ragStatus?: "PENDING" | "READY" | "FAILED";
+  ragState?: RagState;
   createdAt: string;
   updatedAt: string;
 }
@@ -59,7 +105,7 @@ export const documentApi = {
     fileName?: string;
     fileSize?: number;
     mimeType?: string;
-    s3Key?: string;
+    fileUrl?: string;
   }) =>
     api.post<{ success: boolean; data: DocumentItem }>("/documents", data),
 
@@ -296,6 +342,14 @@ export const readingApi = {
     api.get<{ success: boolean; data: DocumentWithNotes[] }>(
       "/reading/notes"
     ),
+getStats: () =>
+    api.get<{ success: boolean; data: ReadingStats }>("/reading/stats"),
+
+  logActivity: (data: { documentId?: number | string; minutes: number; date?: string }) =>
+    api.post<{ success: boolean; data: ReadingStats }>("/reading/log-activity", data),
+
+  updateGoal: (goalMinutes: number) =>
+    api.patch<{ success: boolean; data: ReadingStats }>("/reading/goal", { goalMinutes }),
 };
 
 export type AiAction = "EXPLAIN" | "SUMMARIZE" | "DEFINE";
@@ -321,6 +375,53 @@ export const aiApi = {
     api.post<{ success: boolean; data: AiQueryResponse }>(
       `/documents/${documentId}/ai/query`,
       payload
+    ),
+};
+
+export type RagStatusValue = "PENDING" | "READY" | "FAILED";
+export type RagState = "READY" | "INDEXING" | "NEEDS_INDEX" | "FAILED";
+
+export interface RagStatusResponse {
+  documentId: number;
+  documentStatus: string;
+  ragStatus: RagStatusValue;
+  ragState: RagState;
+  ragError: string | null;
+  ragIndexedAt: string | null;
+  chunkCount: number;
+}
+
+export interface RagSource {
+  pageNumber: number;
+  chunkIndex: number;
+  snippet: string;
+  similarity: number;
+}
+
+export interface RagChatResponse {
+  documentId: number;
+  answer: string;
+  sources: RagSource[];
+  model: string;
+}
+
+export const ragApi = {
+  getStatus: (documentId: string | number) =>
+    api.get<{ success: boolean; data: RagStatusResponse }>(
+      `/documents/${documentId}/rag/status`
+    ),
+
+  reindex: (documentId: string | number) =>
+    api.post<{
+      success: boolean;
+      data: { documentId: number; ragStatus: RagStatusValue; ragState: RagState };
+      message?: string;
+    }>(`/documents/${documentId}/rag/reindex`),
+
+  chat: (documentId: string | number, question: string) =>
+    api.post<{ success: boolean; data: RagChatResponse }>(
+      `/documents/${documentId}/chat`,
+      { question }
     ),
 };
 
