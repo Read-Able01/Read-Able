@@ -29,6 +29,11 @@ import { NotFoundError } from "../../../shared/utils/errors.js";
 import * as documentService from "../document.service.js";
 import { extractTextFromPdfBuffer } from "./pdf-extractor.js";
 import { normalizeText, extractParagraphs } from "./text-normalizer.js";
+import {
+  indexDocumentForRag,
+  markDocumentIndexing,
+  unmarkDocumentIndexing,
+} from "../../rag/rag.service.js";
 
 /**
  * Converts a readable stream to a Buffer.
@@ -68,13 +73,13 @@ export async function extractDocument(document) {
   }
 
   try {
-    const exists = await storageService.fileExists(document.s3Key);
+    const exists = await storageService.fileExists(document.fileUrl);
     if (!exists) {
       throw new NotFoundError("Document file not found in storage");
     }
 
     // Retrieve PDF bytes through storage abstraction
-    const stream = await storageService.getStream(document.s3Key);
+    const stream = await storageService.getStream(document.fileUrl);
     const buffer = await streamToBuffer(stream);
 
     // Page-by-page extraction
@@ -241,4 +246,26 @@ export async function getDocumentProcessingStatus(documentId) {
     select: { status: true },
   });
   return doc ? doc.status : null;
+}
+
+/**
+ * Runs text extraction and then background RAG chunking/embedding for an uploaded document.
+ * RAG indexing failures do NOT mark extraction as failed and never crash upload.
+ *
+ * @param {import("@prisma/client").Document} document
+ * @returns {Promise<Object|null>}
+ */
+export async function extractAndIndexDocument(document) {
+  const docId = document.id;
+  markDocumentIndexing(docId);
+
+  try {
+    const content = await extractDocument(document);
+    if (content && content.status === "PROCESSED") {
+      await indexDocumentForRag(docId);
+    }
+    return content;
+  } finally {
+    unmarkDocumentIndexing(docId);
+  }
 }
